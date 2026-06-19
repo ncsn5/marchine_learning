@@ -19,7 +19,7 @@ os.environ.setdefault("HF_HUB_CACHE", str(Path.home() / ".hf_cache" / "hub"))
 os.makedirs(os.environ["HF_HUB_CACHE"], exist_ok=True)
 
 CODE_DIR = Path(__file__).resolve().parent
-DATASET_DIR = Path("/share/home/tm1078571822880000/a1086439550/test1/dataset")
+DATASET_DIR = Path("/share/home/tm1078571822880000/a944494510/课程项目/dataset")
 FISHEYE_VIDEO_DIR = DATASET_DIR / "fisheye"
 HOLOLENS_VIDEO_DIR = DATASET_DIR / "HoloLens"
 LOCAL_VIT_PATH = CODE_DIR / "models" / "vit-base-patch16-224"

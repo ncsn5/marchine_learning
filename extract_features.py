@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent
-DATASET_DIR = Path("/share/home/tm1078571822880000/a1086439550/test1/dataset")
+DATASET_DIR = Path("/share/home/tm1078571822880000/a944494510/课程项目/dataset")
 FISHEYE_DIR = DATASET_DIR / "fisheye"
 HOLOLENS_DIR = DATASET_DIR / "HoloLens"
 AR_PROCESS_DIR = DATASET_DIR / "AR_Data_Process3.0"

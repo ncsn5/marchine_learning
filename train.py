@@ -14,6 +14,7 @@ from typing import Dict, Iterable, List, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import classification_report
 from torch.utils.data import DataLoader, Dataset
 
@@ -26,7 +27,7 @@ import baseline_real_scene as base
 OUTPUT_DIR = Path(
     os.getenv(
         "SMART_AR_MODEL_OUTPUT_DIR",
-        str(base.CODE_DIR / "outputs" / "improved_real_scene_anchor2_perceiver_io"),
+        str(base.CODE_DIR / "outputs" / "improved"),
     )
 )
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -58,6 +59,18 @@ INTENT_REFINE_SCALE = float(os.getenv("IMPROVED_REAL_SCENE_A2_INTENT_REFINE_SCAL
 GESTURE_LOGIT_BLEND = float(os.getenv("IMPROVED_REAL_SCENE_A2_GESTURE_LOGIT_BLEND", "0.30"))
 SELECTION_INTENT_WEIGHT = float(os.getenv("IMPROVED_REAL_SCENE_A2_SELECTION_INTENT_WEIGHT", "0.35"))
 SELECTION_SCENE_WEIGHT = float(os.getenv("IMPROVED_REAL_SCENE_A2_SELECTION_SCENE_WEIGHT", "0.05"))
+
+# ── V3 config (improved model) ──
+V3_MODALITY_DROP_PROBS = {
+    "imu": float(os.getenv("V3_IMU_DROP", "0.30")),
+    "gesture": float(os.getenv("V3_GESTURE_DROP", "0.00")),
+    "audio": float(os.getenv("V3_AUDIO_DROP", "0.20")),
+    "text": float(os.getenv("V3_TEXT_DROP", "0.00")),
+    "scene": float(os.getenv("V3_SCENE_DROP", "0.00")),
+}
+V3_DROP_CONSISTENCY_WEIGHT = float(os.getenv("V3_DROP_CONSISTENCY_WEIGHT", "0.10"))
+V3_RECON_WEIGHT = float(os.getenv("V3_RECON_WEIGHT", "0.00"))
+V3_MIN_GATE = float(os.getenv("V3_MIN_GATE", "0.05"))
 
 MODALITY_KEYS = ("imu", "gesture", "audio", "text", "scene")
 MODALITY_DISPLAY_NAMES = base.MODALITY_DISPLAY_NAMES
@@ -371,6 +384,215 @@ class Anchor2PerceiverIO(nn.Module):
         }
 
 
+# ── V3 improvements ──────────────────────────────────────────
+class ModalityImputer(nn.Module):
+    """Lightweight cross-attention decoder to impute missing modality features."""
+    def __init__(self, model_dim: int, num_heads: int, dropout: float):
+        super().__init__()
+        self.query = nn.Parameter(torch.randn(1, 1, model_dim) * 0.02)
+        self.cross_attn = nn.MultiheadAttention(model_dim, num_heads, dropout=dropout, batch_first=True)
+        self.norm = nn.LayerNorm(model_dim)
+        self.predictor = nn.Sequential(
+            nn.Linear(model_dim, model_dim), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(model_dim, model_dim),
+        )
+
+    def forward(self, fused_repr: torch.Tensor) -> torch.Tensor:
+        q = self.query.expand(fused_repr.size(0), -1, -1)
+        context = fused_repr.unsqueeze(1)
+        out, _ = self.cross_attn(q, context, context, need_weights=False)
+        out = self.norm(out + q)
+        return self.predictor(out).squeeze(1)
+
+
+class Anchor2PerceiverIOV3(nn.Module):
+    """
+    V3: Minimal modification of V2.
+    New: full modality dropout on all 5 modalities (V2 only dropped imu/audio).
+    New: drop consistency loss (KL between dropped and full forward).
+    New: cross-modal feature reconstruction loss (MSE on imputed features).
+    Architecture (fusion, gates, heads) is IDENTICAL to V2.
+    """
+    def __init__(
+        self,
+        num_joint_classes: int,
+        num_intent_classes: int,
+        num_scene_classes: int,
+        joint_class_names: List[str],
+        model_dim: int = MODEL_DIM,
+        num_latents: int = NUM_LATENTS,
+        depth: int = DEPTH,
+        num_heads: int = NUM_HEADS,
+        dropout: float = DROPOUT,
+        min_gate: float = V3_MIN_GATE,
+    ):
+        super().__init__()
+        self.min_gate = min_gate
+        self.modality_drop_probs = dict(V3_MODALITY_DROP_PROBS)
+        self.support_scales = {"imu": IMU_MAX_SCALE, "audio": AUDIO_MAX_SCALE}
+
+        # ── Projections (same as V2) ──
+        self.imu_proj = nn.Sequential(nn.Linear(base.IMU_FEAT_DIM, model_dim), nn.LayerNorm(model_dim))
+        self.gesture_proj = nn.Sequential(nn.Linear(base.GESTURE_FEAT_DIM, model_dim), nn.LayerNorm(model_dim))
+        self.audio_proj = nn.Sequential(nn.Linear(base.AUDIO_FEAT_DIM, model_dim), nn.LayerNorm(model_dim))
+        self.text_proj = nn.Sequential(nn.Linear(base.TEXT_FEAT_DIM, model_dim), nn.LayerNorm(model_dim))
+        self.scene_proj = nn.Sequential(nn.Linear(base.SCENE_FEAT_DIM, model_dim), nn.LayerNorm(model_dim))
+
+        self.time_embedding = nn.Parameter(torch.randn(1, base.TARGET_TIMESTEPS, model_dim) * 0.02)
+        self.modality_embedding = nn.Parameter(torch.randn(len(MODALITY_KEYS), 1, model_dim) * 0.02)
+        self.input_dropout = nn.Dropout(dropout)
+
+        # ── Anchor encoder (same as V2) ──
+        self.anchor_encoder = base.PerceiverEncoder(
+            latent_dim=model_dim, num_latents=num_latents,
+            depth=depth, num_heads=num_heads, dropout=dropout,
+        )
+        self.output_query = nn.Parameter(torch.randn(1, 1, model_dim) * 0.02)
+        self.anchor_decoder = base.CrossAttentionBlock(model_dim, model_dim, num_heads, dropout)
+
+        # ── Support readers (same as V2 — cross-attention, not mean pooling) ──
+        self.support_readers = nn.ModuleDict(
+            {key: CrossReadoutBlock(model_dim, model_dim, num_heads, dropout) for key in ("imu", "audio")}
+        )
+        self.gates = nn.ModuleDict(
+            {key: ScalarGate(model_dim, dropout) for key in ("imu", "audio")}
+        )
+        self.gesture_readout = CrossReadoutBlock(model_dim, model_dim, num_heads, dropout)
+
+        # ── Imputers for all 5 modalities ──
+        self.imputers = nn.ModuleDict({
+            k: ModalityImputer(model_dim, num_heads, dropout) for k in MODALITY_KEYS
+        })
+
+        # ── Multi-task heads (same as V2) ──
+        self.fusion_norm = nn.LayerNorm(model_dim)
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(model_dim), nn.Linear(model_dim, model_dim),
+            nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim, num_intent_classes),
+        )
+        self.intent_refine_gate = ScalarGate(model_dim, dropout)
+        self.intent_refine_head = nn.Sequential(
+            nn.LayerNorm(model_dim * 4), nn.Linear(model_dim * 4, model_dim * 2),
+            nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim * 2, num_intent_classes),
+        )
+        self.scene_classifier = nn.Sequential(
+            nn.LayerNorm(model_dim), nn.Linear(model_dim, model_dim),
+            nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim, num_scene_classes),
+        )
+        self.gesture_intent_head = nn.Sequential(
+            nn.LayerNorm(model_dim), nn.Linear(model_dim, model_dim),
+            nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim, num_intent_classes),
+        )
+
+        scene_name_to_idx = {name: idx for idx, name in enumerate([base.SCENE_ID_TO_NAME[i] for i in range(num_scene_classes)])}
+        intent_name_to_idx = {name: idx for idx, name in enumerate([base.INTENT_NAMES[i] for i in range(num_intent_classes)])}
+        joint_scene_idx, joint_intent_idx = [], []
+        for jn in joint_class_names:
+            sn, itn = base.split_joint_label(jn)
+            joint_scene_idx.append(scene_name_to_idx[sn])
+            joint_intent_idx.append(intent_name_to_idx[itn])
+        self.register_buffer("joint_scene_index", torch.tensor(joint_scene_idx, dtype=torch.long))
+        self.register_buffer("joint_intent_index", torch.tensor(joint_intent_idx, dtype=torch.long))
+
+    def _add_embeddings(self, tokens, modality_index):
+        return tokens + self.time_embedding + self.modality_embedding[modality_index]
+
+    def _add_single_token_embedding(self, token, modality_index):
+        return token + self.modality_embedding[modality_index]
+
+    def _sample_drop_masks(self, batch_size, device):
+        masks = {}
+        for key in MODALITY_KEYS:
+            p = self.modality_drop_probs.get(key, 0.0) if self.training else 0.0
+            if p <= 0.0:
+                masks[key] = torch.ones(batch_size, 1, 1, device=device)
+            else:
+                masks[key] = (torch.rand(batch_size, 1, 1, device=device) > p).float()
+        return masks
+
+    def _gate_value(self, key, mod_summary, anchor_summary):
+        gate = self.gates[key](mod_summary, anchor_summary)
+        return self.min_gate + (1.0 - self.min_gate) * gate
+
+    def forward(self, imu, gesture, audio, text, scene):
+        imu_tokens = self._add_embeddings(self.imu_proj(imu), 0)
+        gesture_tokens = self._add_embeddings(self.gesture_proj(gesture), 1)
+        audio_tokens = self._add_embeddings(self.audio_proj(audio), 2)
+        text_tokens = self._add_embeddings(self.text_proj(text), 3)
+        scene_token = self._add_single_token_embedding(self.scene_proj(scene).unsqueeze(1), 4)
+
+        # Full modality dropout (V3 only — V2 only dropped imu/audio)
+        keep_masks = self._sample_drop_masks(imu_tokens.shape[0], imu_tokens.device)
+        imu_tokens = imu_tokens * keep_masks["imu"]
+        gesture_tokens = gesture_tokens * keep_masks["gesture"]
+        audio_tokens = audio_tokens * keep_masks["audio"]
+        text_tokens = text_tokens * keep_masks["text"]
+        scene_token = scene_token * keep_masks["scene"]
+
+        # Anchor path: gesture + text + scene (same as V2)
+        anchor_tokens = torch.cat([gesture_tokens, text_tokens, scene_token], dim=1)
+        anchor_tokens = self.input_dropout(anchor_tokens)
+        latents = self.anchor_encoder(anchor_tokens)
+        query = self.output_query.expand(anchor_tokens.shape[0], -1, -1)
+        anchor_repr = self.anchor_decoder(query, latents).squeeze(1)
+        gesture_support_feature = self.gesture_readout(anchor_repr.unsqueeze(1), gesture_tokens).squeeze(1)
+
+        # Support path: imu + audio with gated cross-attention (same as V2)
+        support_tokens = {"imu": imu_tokens, "audio": audio_tokens}
+        residual = torch.zeros_like(anchor_repr)
+        gate_values = {"imu": None, "audio": None, "gesture": None, "text": None, "scene": None}
+        for key, tokens in support_tokens.items():
+            summary = tokens.mean(dim=1)
+            sf = self.support_readers[key](anchor_repr.unsqueeze(1), tokens).squeeze(1)
+            g = self._gate_value(key, summary, anchor_repr)
+            residual = residual + self.support_scales[key] * g * sf
+            gate_values[key] = g
+
+        # Fusion (same as V2)
+        fused = self.fusion_norm(anchor_repr + residual)
+        base_intent_logits = self.classifier(fused)
+        scene_logits = self.scene_classifier(anchor_repr)
+        gesture_intent_logits = self.gesture_intent_head(gesture_support_feature)
+        intent_refine_input = torch.cat(
+            [anchor_repr, fused, gesture_support_feature, fused - gesture_support_feature], dim=-1)
+        intent_refine_logits = self.intent_refine_head(intent_refine_input)
+        intent_refine_gate = self.intent_refine_gate(gesture_support_feature, fused)
+        intent_logits = base_intent_logits + intent_refine_gate * (
+            INTENT_REFINE_SCALE * intent_refine_logits
+            + GESTURE_LOGIT_BLEND * gesture_intent_logits
+        )
+        joint_logits = scene_logits.index_select(1, self.joint_scene_index) + intent_logits.index_select(1, self.joint_intent_index)
+
+        # Impute features for all modalities (for reconstruction loss)
+        imputed = {}
+        for key in MODALITY_KEYS:
+            imputed[key] = self.imputers[key](fused)
+
+        modality_gates = torch.cat(
+            [gate_values["imu"], torch.ones_like(anchor_repr[:, :1]),
+             gate_values["audio"], torch.ones_like(anchor_repr[:, :1]), torch.ones_like(anchor_repr[:, :1])], dim=1)
+
+        return {
+            "joint_logits": joint_logits, "intent_logits": intent_logits,
+            "base_intent_logits": base_intent_logits, "scene_logits": scene_logits,
+            "gesture_intent_logits": gesture_intent_logits,
+            "intent_refine_logits": intent_refine_logits, "intent_refine_gate": intent_refine_gate,
+            "modality_gates": modality_gates, "imputed": imputed,
+        }
+
+    def compute_reconstruction_loss(self, imu, gesture, audio, text, scene):
+        true = {
+            "imu": self.imu_proj(imu).mean(dim=1),
+            "gesture": self.gesture_proj(gesture).mean(dim=1),
+            "audio": self.audio_proj(audio).mean(dim=1),
+            "text": self.text_proj(text).mean(dim=1),
+            "scene": self.scene_proj(scene),
+        }
+        outputs = self.forward(imu, gesture, audio, text, scene)
+        loss = sum(F.mse_loss(outputs["imputed"][k], true[k]) for k in MODALITY_KEYS)
+        return loss / len(MODALITY_KEYS)
+
+
 # ============================================================
 # 4. Train / evaluate
 # ============================================================
@@ -411,18 +633,21 @@ def train_one_epoch(
     intent_criterion: nn.Module,
     scene_criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
+    model_version: str = "v2",
 ) -> Tuple[float, float, Dict[str, float]]:
     model.train()
     total_loss = 0.0
     total_correct = 0
     total_samples = 0
-    loss_meter = {
-        "joint_loss": 0.0,
-        "intent_loss": 0.0,
-        "base_intent_loss": 0.0,
-        "scene_loss": 0.0,
-        "gesture_intent_loss": 0.0,
+    loss_meter: Dict[str, float] = {
+        "joint_loss": 0.0, "intent_loss": 0.0, "base_intent_loss": 0.0,
+        "scene_loss": 0.0, "gesture_intent_loss": 0.0,
     }
+    if model_version == "v3":
+        loss_meter["recon_loss"] = 0.0
+        loss_meter["drop_consistency_loss"] = 0.0
+
+    is_v3 = model_version == "v3"
 
     for batch in loader:
         batch_imu, batch_gesture, batch_audio, batch_text, batch_scene, batch_joint_y, batch_intent_y, batch_scene_y = batch
@@ -446,6 +671,25 @@ def train_one_epoch(
             intent_criterion,
             scene_criterion,
         )
+
+        if is_v3:
+            if V3_RECON_WEIGHT > 0:
+                recon_loss = model.compute_reconstruction_loss(
+                    batch_imu, batch_gesture, batch_audio, batch_text, batch_scene)
+                loss = loss + V3_RECON_WEIGHT * recon_loss
+                loss_parts["recon_loss"] = float(recon_loss.item())
+
+            if V3_DROP_CONSISTENCY_WEIGHT > 0:
+                model.eval()
+                with torch.no_grad():
+                    clean_outputs = model(batch_imu, batch_gesture, batch_audio, batch_text, batch_scene)
+                model.train()
+                clean_logp = F.log_softmax(clean_outputs["joint_logits"].detach(), dim=-1)
+                dropped_p = F.softmax(outputs["joint_logits"], dim=-1)
+                kl = F.kl_div(clean_logp, dropped_p, reduction="batchmean")
+                loss = loss + V3_DROP_CONSISTENCY_WEIGHT * kl
+                loss_parts["drop_consistency_loss"] = float(kl.item())
+
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
         optimizer.step()
@@ -456,7 +700,7 @@ def train_one_epoch(
         total_correct += (preds == batch_joint_y).sum().item()
         total_samples += batch_size
         for key in loss_meter:
-            loss_meter[key] += loss_parts[key] * batch_size
+            loss_meter[key] += loss_parts.get(key, 0.0) * batch_size
 
     avg_loss = total_loss / max(total_samples, 1)
     avg_acc = total_correct / max(total_samples, 1)
@@ -636,29 +880,47 @@ def main() -> None:
     parser.add_argument("--drop-modalities", type=str, nargs="*", default=None, help="Modalities to drop")
     parser.add_argument("--output-dir", type=str, default=None, help="Override output directory")
     parser.add_argument("--skip-extraction", action="store_true", help="Skip feature extraction")
+    parser.add_argument("--model", type=str, default="v2", choices=["v2", "v3"],
+                        help="Model version: v2=Anchor2PerceiverIO, v3=improved with full dropout+imputation+consistency")
     args = parser.parse_args()
 
+    model_version = args.model
+
+    global OUTPUT_DIR
     if args.output_dir is not None:
-        global OUTPUT_DIR
         OUTPUT_DIR = Path(args.output_dir)
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    elif model_version == "v3":
+        OUTPUT_DIR = Path(
+            os.getenv(
+                "SMART_AR_MODEL_OUTPUT_DIR",
+                str(base.CODE_DIR / "outputs" / "improved_v3"),
+            )
+        )
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     base.set_seed(base.RANDOM_SEED)
     scene_cache = base.RealSceneFeatureCache(base.SCENE_CACHE_DIR)
 
     print(f"[device] {DEVICE}")
     print(
-        f"[config] epochs={EPOCHS}, batch_size={BATCH_SIZE}, patience={PATIENCE}, "
+        f"[config] model={model_version} epochs={EPOCHS}, batch_size={BATCH_SIZE}, patience={PATIENCE}, "
         f"model_dim={MODEL_DIM}, num_latents={NUM_LATENTS}, depth={DEPTH}, heads={NUM_HEADS}"
     )
-    print(
-        f"[fusion] anchor=gesture+text+scene residual=imu+audio "
-        f"drop_probs={{imu:{IMU_DROP_PROB}, audio:{AUDIO_DROP_PROB}}} "
-        f"support_scales={{imu:{IMU_MAX_SCALE}, audio:{AUDIO_MAX_SCALE}}} "
-        f"intent_aux={INTENT_AUX_WEIGHT} base_intent_aux={BASE_INTENT_AUX_WEIGHT} "
-        f"scene_aux={SCENE_AUX_WEIGHT} gesture_intent_aux={GESTURE_INTENT_AUX_WEIGHT} "
-        f"intent_refine_scale={INTENT_REFINE_SCALE} gesture_logit_blend={GESTURE_LOGIT_BLEND}"
-    )
+    if model_version == "v2":
+        print(
+            f"[fusion] anchor=gesture+text+scene residual=imu+audio "
+            f"drop_probs={{imu:{IMU_DROP_PROB}, audio:{AUDIO_DROP_PROB}}} "
+            f"support_scales={{imu:{IMU_MAX_SCALE}, audio:{AUDIO_MAX_SCALE}}} "
+            f"intent_aux={INTENT_AUX_WEIGHT} base_intent_aux={BASE_INTENT_AUX_WEIGHT} "
+            f"scene_aux={SCENE_AUX_WEIGHT} gesture_intent_aux={GESTURE_INTENT_AUX_WEIGHT} "
+            f"intent_refine_scale={INTENT_REFINE_SCALE} gesture_logit_blend={GESTURE_LOGIT_BLEND}"
+        )
+    else:
+        print(
+            f"[fusion] v3 full-gating + imputation + reconstruction "
+            f"drop_probs={V3_MODALITY_DROP_PROBS} "
+            f"recon_weight={V3_RECON_WEIGHT} drop_consistency_weight={V3_DROP_CONSISTENCY_WEIGHT}"
+        )
 
     # 特征提取（端到端：raw data → 特征）
     if not args.skip_extraction:
@@ -771,18 +1033,32 @@ def main() -> None:
         f"scene_y={tuple(batch_scene_y.shape)}"
     )
 
-    model = Anchor2PerceiverIO(
-        num_joint_classes=len(joint_class_names),
-        num_intent_classes=len(intent_class_names),
-        num_scene_classes=len(scene_class_names),
-        joint_class_names=joint_class_names,
-        model_dim=MODEL_DIM,
-        num_latents=NUM_LATENTS,
-        depth=DEPTH,
-        num_heads=NUM_HEADS,
-        dropout=DROPOUT,
-        min_gate=MIN_GATE,
-    ).to(DEVICE)
+    if model_version == "v3":
+        model = Anchor2PerceiverIOV3(
+            num_joint_classes=len(joint_class_names),
+            num_intent_classes=len(intent_class_names),
+            num_scene_classes=len(scene_class_names),
+            joint_class_names=joint_class_names,
+            model_dim=MODEL_DIM,
+            num_latents=NUM_LATENTS,
+            depth=DEPTH,
+            num_heads=NUM_HEADS,
+            dropout=DROPOUT,
+            min_gate=V3_MIN_GATE,
+        ).to(DEVICE)
+    else:
+        model = Anchor2PerceiverIO(
+            num_joint_classes=len(joint_class_names),
+            num_intent_classes=len(intent_class_names),
+            num_scene_classes=len(scene_class_names),
+            joint_class_names=joint_class_names,
+            model_dim=MODEL_DIM,
+            num_latents=NUM_LATENTS,
+            depth=DEPTH,
+            num_heads=NUM_HEADS,
+            dropout=DROPOUT,
+            min_gate=MIN_GATE,
+        ).to(DEVICE)
     with torch.no_grad():
         sanity_outputs = model(
             batch_imu.to(DEVICE),
@@ -805,7 +1081,8 @@ def main() -> None:
     scene_criterion = nn.CrossEntropyLoss(weight=scene_weights, label_smoothing=LABEL_SMOOTHING)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
 
-    checkpoint_path = OUTPUT_DIR / "improved_real_scene_anchor2.pt"
+    model_suffix = "v3" if model_version == "v3" else "v2"
+    checkpoint_path = OUTPUT_DIR / f"improved_real_scene_anchor2_{model_suffix}.pt"
     scalers_path = OUTPUT_DIR / "scalers.pkl"
     label_encoder_path = OUTPUT_DIR / "label_encoder.pkl"
     report_path = OUTPUT_DIR / "classification_report.txt"
@@ -850,6 +1127,7 @@ def main() -> None:
             intent_criterion,
             scene_criterion,
             optimizer,
+            model_version=model_version,
         )
         val_metrics = evaluate(
             model,

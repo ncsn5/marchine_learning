@@ -55,8 +55,10 @@ def run_noise(exp_type):
                 else:
                     print(f"  [OK]")
             else:
+                model_flag = ["--model", "v3"] if exp_type == "improved_v3" else []
                 cmd = [
                     sys.executable, str(CODE_DIR / "train.py"),
+                    *model_flag,
                     "--noise-modality", mod,
                     "--noise-ratio", str(r),
                     "--output-dir", str(out_dir),
@@ -79,8 +81,10 @@ def run_drop(exp_type):
             with open(log, "w") as f:
                 subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=7200)
         else:
+            model_flag = ["--model", "v3"] if exp_type == "improved_v3" else []
             cmd = [
                 sys.executable, str(CODE_DIR / "train.py"),
+                *model_flag,
                 "--drop-modalities", mod,
                 "--output-dir", str(out_dir),
                 "--skip-extraction",
@@ -101,8 +105,10 @@ def run_drop(exp_type):
                 with open(log, "w") as f:
                     subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=7200)
             else:
+                model_flag = ["--model", "v3"] if exp_type == "improved_v3" else []
                 cmd = [
                     sys.executable, str(CODE_DIR / "train.py"),
+                    *model_flag,
                     "--drop-modalities", m1, m2,
                     "--output-dir", str(out_dir),
                     "--skip-extraction",
@@ -121,8 +127,10 @@ def run_clean(exp_type):
         with open(log, "w") as f:
             subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=7200)
     else:
+        model_flag = ["--model", "v3"] if exp_type == "improved_v3" else []
         cmd = [
             sys.executable, str(CODE_DIR / "train.py"),
+            *model_flag,
             "--output-dir", str(out_dir),
             "--skip-extraction",
         ]
@@ -154,11 +162,11 @@ def main():
     parser.add_argument("--drop", action="store_true")
     parser.add_argument("--clean", action="store_true")
     parser.add_argument("--all", action="store_true")
-    parser.add_argument("--type", choices=["baseline", "improved", "all"], default="all",
+    parser.add_argument("--type", choices=["baseline", "improved", "improved_v3", "all"], default="all",
                         help="Model type to experiment with")
     args = parser.parse_args()
 
-    types = ["baseline", "improved"] if args.type == "all" else [args.type]
+    types = ["baseline", "improved", "improved_v3"] if args.type == "all" else [args.type]
 
     for t in types:
         print(f"\n{'='*60}")
